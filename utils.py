@@ -23,20 +23,60 @@ def _get_secret(section: str, key: str, fallback: str = "") -> str:
     except Exception:
         return fallback
 
-SUPABASE_URL      = _get_secret("supabase", "url",      "https://lfwdstvfqoziyewdfkdv.supabase.co")
-SUPABASE_ANON_KEY = _get_secret("supabase", "anon_key", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imxmd2RzdHZmcW96aXlld2Rma2R2Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzUxODIzNzMsImV4cCI6MjA5MDc1ODM3M30.BxVhK0oPD0YbDB7NjrGtnUzvIN94fcfh4fJPua2mc6E")
+SUPABASE_URL = _get_secret("supabase", "url", "https://lfwdstvfqoziyewdfkdv.supabase.co")
+
+# ใช้ service_role key (เก็บใน Streamlit Secrets เท่านั้น) — ฝั่ง server เรียกฐานข้อมูลได้แม้เปิด RLS
+# ถ้ายังไม่ได้ตั้งค่า จะ fallback เป็น anon key (publishable key ไม่ใช่ความลับ —
+# หลังปิดสิทธิ์ anon ด้วย RLS แล้ว key นี้จะอ่าน/เขียนข้อมูลไม่ได้)
+_ANON_KEY = (
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imxmd2RzdHZmcW96aXlld2Rma2R2Iiwicm9sZSI6"
+    "ImFub24iLCJpYXQiOjE3NzUxODIzNzMsImV4cCI6MjA5MDc1ODM3M30.BxVhK0oPD0YbDB7NjrGtnUzvIN94fcfh4fJPua2mc6E"
+)
+SUPABASE_KEY = (
+    _get_secret("supabase", "service_key")
+    or _get_secret("supabase", "anon_key")
+    or _ANON_KEY
+)
 TABLE             = "pipe_repairs"
 TECHNICIANS_TABLE = "technicians"
 
-TELEGRAM_BOT_TOKEN = _get_secret("telegram", "bot_token", "8719386203:AAGPqCrdE-JQ6-VbQ967dVuzD4hi7tHXgz8")
-TELEGRAM_CHAT_ID   = _get_secret("telegram", "chat_id",   "-1003878541089")
+# Telegram — ต้องตั้งใน Streamlit Secrets เท่านั้น (ห้ามใส่ token ในโค้ด)
+TELEGRAM_BOT_TOKEN = _get_secret("telegram", "bot_token")
+TELEGRAM_CHAT_ID   = _get_secret("telegram", "chat_id", "-1003878541089")
 
 HEADERS = {
-    "apikey": SUPABASE_ANON_KEY,
-    "Authorization": f"Bearer {SUPABASE_ANON_KEY}",
+    "apikey": SUPABASE_KEY,
+    "Authorization": f"Bearer {SUPABASE_KEY}",
     "Content-Type": "application/json",
     "Prefer": "return=representation",
 }
+
+_TIMEOUT = 15
+_DB_DOWN_MSG = (
+    "⚠️ เชื่อมต่อฐานข้อมูลไม่ได้ — ฐานข้อมูล Supabase อาจถูกพัก (pause) "
+    "หรืออินเทอร์เน็ตขัดข้อง กรุณาลองใหม่อีกครั้ง หรือแจ้งผู้ดูแลระบบ"
+)
+
+
+def _db(method: str, path: str, **kw):
+    """เรียก Supabase REST — คืน Response หรือ None ถ้าเชื่อมต่อไม่ได้ (แสดงข้อความแทน traceback)"""
+    kw.setdefault("headers", HEADERS)
+    kw.setdefault("timeout", _TIMEOUT)
+    try:
+        return requests.request(method, f"{SUPABASE_URL}/rest/v1/{path}", **kw)
+    except requests.exceptions.RequestException:
+        if not st.session_state.get("_db_down_shown"):
+            st.session_state["_db_down_shown"] = True
+            st.error(_DB_DOWN_MSG)
+        return None
+
+
+def _json(r):
+    try:
+        return r.json()
+    except ValueError:
+        return {"error": r.text}
+
 
 # ─────────────────────────────────────────
 #  SUPABASE HELPERS — pipe_repairs
@@ -47,37 +87,31 @@ def fetch_all(filters: dict = None, limit: int = 500):
     if filters:
         for k, v in filters.items():
             params += f"&{k}=eq.{v}"
-    r = requests.get(f"{SUPABASE_URL}/rest/v1/{TABLE}{params}", headers=HEADERS)
-    return r.json() if r.ok else []
+    r = _db("GET", f"{TABLE}{params}")
+    return r.json() if r is not None and r.ok else []
 
 
 def insert_record(data: dict):
     """เพิ่มข้อมูลใหม่"""
-    r = requests.post(
-        f"{SUPABASE_URL}/rest/v1/{TABLE}",
-        headers=HEADERS,
-        json=data,
-    )
-    return r.ok, r.json()
+    r = _db("POST", TABLE, json=data)
+    if r is None:
+        return False, {"error": _DB_DOWN_MSG}
+    return r.ok, _json(r)
 
 
 def update_record(record_id: int, data: dict):
     """อัปเดตข้อมูล"""
-    h = {**HEADERS, "Prefer": "return=representation"}
-    r = requests.patch(
-        f"{SUPABASE_URL}/rest/v1/{TABLE}?id=eq.{record_id}",
-        headers=h,
-        json=data,
-    )
-    return r.ok, r.json()
+    r = _db("PATCH", f"{TABLE}?id=eq.{record_id}", json=data)
+    if r is None:
+        return False, {"error": _DB_DOWN_MSG}
+    return r.ok, _json(r)
 
 
 def delete_record(record_id: int):
     """ลบรายการงานซ่อม"""
-    r = requests.delete(
-        f"{SUPABASE_URL}/rest/v1/{TABLE}?id=eq.{record_id}",
-        headers=HEADERS,
-    )
+    r = _db("DELETE", f"{TABLE}?id=eq.{record_id}")
+    if r is None:
+        return False, 0
     return r.ok, r.status_code
 
 
@@ -89,29 +123,24 @@ def fetch_technicians(active_only: bool = True):
     params = "?select=*&order=name.asc"
     if active_only:
         params += "&active=eq.true"
-    r = requests.get(f"{SUPABASE_URL}/rest/v1/{TECHNICIANS_TABLE}{params}", headers=HEADERS)
-    return r.json() if r.ok else []
+    r = _db("GET", f"{TECHNICIANS_TABLE}{params}")
+    return r.json() if r is not None and r.ok else []
 
 
 def insert_technician(data: dict):
     """เพิ่มพนักงาน/ช่างใหม่"""
-    r = requests.post(
-        f"{SUPABASE_URL}/rest/v1/{TECHNICIANS_TABLE}",
-        headers=HEADERS,
-        json=data,
-    )
-    return r.ok, r.json()
+    r = _db("POST", TECHNICIANS_TABLE, json=data)
+    if r is None:
+        return False, {"error": _DB_DOWN_MSG}
+    return r.ok, _json(r)
 
 
 def update_technician(tech_id: int, data: dict):
     """อัปเดตข้อมูลพนักงาน"""
-    h = {**HEADERS, "Prefer": "return=representation"}
-    r = requests.patch(
-        f"{SUPABASE_URL}/rest/v1/{TECHNICIANS_TABLE}?id=eq.{tech_id}",
-        headers=h,
-        json=data,
-    )
-    return r.ok, r.json()
+    r = _db("PATCH", f"{TECHNICIANS_TABLE}?id=eq.{tech_id}", json=data)
+    if r is None:
+        return False, {"error": _DB_DOWN_MSG}
+    return r.ok, _json(r)
 
 
 def get_technician_names(role_filter: str = None):
